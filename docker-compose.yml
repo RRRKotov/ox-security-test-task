@@ -1,0 +1,101 @@
+x-connections: &connections
+  DATABASE_URL: postgres://guardian:guardian@db:5432/guardian
+  REDIS_URL: redis://redis:6379
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: guardian
+      POSTGRES_PASSWORD: guardian
+      POSTGRES_DB: guardian
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      # Without -h this would pass during the image's temporary init server.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "guardian"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine
+    # BullMQ requires noeviction; evicted keys would mean lost jobs.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:6380:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  # Holds the vulnerability database so the worker fits within its memory limit.
+  trivy:
+    image: aquasec/trivy:0.77.0
+    command: ["server", "--listen", "0.0.0.0:4954"]
+    volumes:
+      - trivy-cache:/root/.cache/trivy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:4954/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      # The first start downloads the vulnerability database.
+      start_period: 10m
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      target: api
+    environment:
+      <<: *connections
+      EMBEDDED_WORKER: "false"
+    ports:
+      - "127.0.0.1:3000:3000"
+    mem_limit: 200m
+    memswap_limit: 200m
+    init: true
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      target: worker
+    environment:
+      <<: *connections
+      TRIVY_SERVER_URL: http://trivy:4954
+      WORK_DIR: /work
+      GOMEMLIMIT: 90MiB
+    volumes:
+      - work:/work
+    mem_limit: 200m
+    memswap_limit: 200m
+    init: true
+    stop_grace_period: 30s
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      trivy:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  db-data:
+  redis-data:
+  trivy-cache:
+  work:
